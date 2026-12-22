@@ -22,7 +22,7 @@
 # ---------------------------------------------------------- Customization (You can change these values!) ----------------------------------------------------------
 # ------------------------------------------------------------------------------------------------------------------------------------------------------------------
  # Maximum number of warnings to show per export
-MAX_WARNINGS_SHOWN = 1
+MAX_WARNINGS_SHOWN = 25
  # Number of slots in the export windows
 EXPORT_WINDOW_NUMSLOTS = 100
  # To export any black vertices as white, set to 'True'. Otherwise, set to 'False'.
@@ -37,36 +37,25 @@ CameraAnimationStrength = 1
 import os
 import maya.cmds as cmds
 import maya.mel as mel
-import math
 import sys
-import datetime
 import os.path
 import traceback
 import maya.OpenMaya as OpenMaya
 import maya.OpenMayaAnim as OpenMayaAnim
-import socket
 import subprocess
 import webbrowser
 import queue
 import winreg as reg
-import time
-import struct
-import shutil
-import zipfile
-import re
 import json
-import importlib
 from PyCoD import xmodel as xModel
 from PyCoD import xanim as xAnim
-from array import array
-from subprocess import Popen, PIPE, STDOUT
+from contextlib import contextmanager
 
 
 WarningsDuringExport = 0 # Number of warnings shown during current export
 CM_TO_INCH = 0.3937007874015748031496062992126 # 1cm = 50/127in
 M_PI = 3.14159265359
 FILE_VERSION = 2.91
-# VERSION_CHECK_URL = "https://raw.githubusercontent.com/Ray1235/CoDMayaTools/master/version"
  # Registry path for global data storage
 GLOBAL_STORAGE_REG_KEY = (reg.HKEY_CURRENT_USER, "Software\\CoDMayaTools")
 #                name     :         control code name,                control friendly name,    data storage node name,    refresh function,        export function
@@ -99,8 +88,6 @@ RENAME_DICTONARY = {("tag_weapon", "tag_torso") : "tag_weapon_right",
 # Tags to attach
 GUN_BASE_TAGS = ["j_gun", "j_gun1",  "j_gun", "j_gun1", "tag_weapon", "tag_weapon1"]
 VIEW_HAND_TAGS = ["t7:tag_weapon_right", "t7:tag_weapon_left", "tag_weapon", "tag_weapon1", "tag_weapon_right", "tag_weapon_left"]
-# Supported xModel Versions for importing.
-SUPPORTED_XMODELS = [25, 62]
 # xModel Versions based off games
 XMODEL_VERSION = {
     "CoD1" : 5,
@@ -164,11 +151,10 @@ def CreateMenu():
     cmds.menuItem("AutomaticRename", label='Automatically rename joints (J_GUN, etc.)', checkBox=QueryToggableOption('AutomaticRename'), command=lambda x:SetToggableOption('AutomaticRename') )
     cmds.menuItem("PrefixNoteType", label='Automatically prefix notetracks with type (sndnt# or rmbnt#)', checkBox=QueryToggableOption('PrefixNoteType'), command=lambda x:SetToggableOption('PrefixNoteType') )
     cmds.menuItem("MeshMerge", label='Merge Meshes on export', checkBox=QueryToggableOption('MeshMerge'), command=lambda x:SetToggableOption('MeshMerge') )
-    cmds.menuItem("AutoUpdate", label='Auto Updates', checkBox=QueryToggableOption('AutoUpdate'), command=lambda x:SetToggableOption('AutoUpdate') )
     # cmds.menuItem("PrintExport", label='Print xmodel_export information.', checkBox=QueryToggableOption('PrintExport'), command=lambda x:SetToggableOption('PrintExport')" )
     cmds.setParent(menu, menu=True)
     cmds.menuItem(divider=True)
-    # For easy script updating
+    # Reload this script after editing it
     cmds.menuItem(
     label="Reload Script",
     command=ReloadSelf
@@ -214,7 +200,7 @@ def GetCurrentGame(return_dict=False):
         # Failed, create it and fall back to Bo3
         storageKey = reg.OpenKey(GLOBAL_STORAGE_REG_KEY[0], GLOBAL_STORAGE_REG_KEY[1], 0, reg.KEY_ALL_ACCESS)
         try:
-            reg.SetValueEx(storageKey, "CurrentGame", 0, reg.REG_SZ , 0 ,"CoD12")
+            reg.SetValueEx(storageKey, "CurrentGame", 0, reg.REG_SZ, "CoD12")
             game = reg.QueryValueEx(storageKey, "CurrentGame")[0]
         except:
             # Fall back to Black Ops III if a game isn't set, and we can't create one.
@@ -227,643 +213,6 @@ def GetCurrentGame(return_dict=False):
     # Return current game for everything else
     else:
         return game
-
-# ------------------------------------------------------------------------------------------------------------------------------------------------------------------
-# ------------------------------------------------------------------------- Import Common --------------------------------------------------------------------------
-# ------------------------------------------------------------------------------------------------------------------------------------------------------------------
-def ImportFileSelectDialog(codRootPath, type):
-    print(codRootPath)
-    importFrom = None
-    if cmds.about(version=True)[:4] == "2012": # There is a bug in later versions of Maya with the file browser dialog and files with no extension
-        importFrom = cmds.fileDialog2(fileMode=1, fileFilter="%s Files (*)" % type, caption="Import %s" % type, startingDirectory=os.path.join(codRootPath, "raw/%s/" % type.lower()))
-    else:
-        importFrom = cmds.fileDialog2(fileMode=1, dialogStyle=1, fileFilter="%s Files (*)" % type, caption="Import %s" % type, startingDirectory=os.path.join(codRootPath, "raw/%s/" % type.lower()))
-
-    if importFrom == None or len(importFrom) == 0 or importFrom[0].strip() == "":
-        return None
-    path = importFrom[0].strip()
-
-    pathSplit = os.path.splitext(path) # Fix bug with Maya 2013
-    if pathSplit[1] == ".*":
-        path = pathSplit
-
-    return path
-
-def UnitQuaternionToDegrees(x, y, z):
-    w = math.sqrt(1 - x*x - y*y - z*z) # The 4th component of a quaternion can be found from the other 3 components in unit quaternions
-    euler = OpenMaya.MQuaternion(x, y, z, w).asEulerRotation()
-    return (math.degrees(euler.x), math.degrees(euler.y), math.degrees(euler.z))
-
-def ReadJointRotation(f):
-    rot = struct.unpack('<hhh', f.read(6))
-    # Rotation is stored as a unit quaternion, but only the X, Y, and Z components are given, as integers scaled to -32768 to 32767
-    rot = UnitQuaternionToDegrees(rot[0] / 32768.0, rot[1] / 32768.0, rot[2] / 32768.0)
-    return rot
-
-def ReadNullTerminatedString(f):
-    byte = f.read(1)
-    string = ""
-    while struct.unpack('B', byte)[0] != 0:
-        string += byte
-        byte = f.read(1)
-
-    return string
-
-def AutoCapsJointName(name):
-    if name.startswith("tag"):
-        return name.upper()
-
-    name = name.capitalize()
-
-    name = name.replace("_le_", "_LE_")
-    name = name.replace("_ri_", "_RI_")
-
-    if name[-3:] == "_le":
-        name = name[:-3] + "_LE"
-    if name[-3:] == "_ri":
-        name = name[:-3] + "_RI"
-
-    # Capitalize the letter after each underscore
-    indices = set([m.start() for m in re.finditer("_", name)])
-    return "".join(c.upper() if (i-1) in indices else c for i, c in enumerate(name))
-
-
-
-# ------------------------------------------------------------------------------------------------------------------------------------------------------------------
-# -------------------------------------------------------------------------- Import XAnim --------------------------------------------------------------------------
-# ------------------------------------------------------------------------------------------------------------------------------------------------------------------
-def ImportXAnim(game):
-    codRootPath = GetRootFolder(None, game) # Only call this once, because it might create a dialog box
-    xanimPath = ImportFileSelectDialog(codRootPath, "XAnim")
-    if not xanimPath:
-        return
-
-    print("Importing XAnim '%s'" % os.path.basename(xanimPath))
-    with open(xanimPath, "rb") as f:
-        # Check file version
-        version = f.read(2)
-        if len(version) == 0 or struct.unpack('H', version)[0] != 17:
-            MessageBox("ERROR: Not a valid XAnim file")
-            return
-
-        # Header
-        numFrames = struct.unpack('<H', f.read(2))[0]
-        numJoints = struct.unpack('<H', f.read(2))[0]
-        fileInfoBitfield = struct.unpack('<H', f.read(2))[0]
-        framerate = struct.unpack('<H', f.read(2))[0]
-
-        # Get anim type as string
-        animType = "absolute"
-        if fileInfoBitfield & 2:
-            animType = "delta"
-        elif fileInfoBitfield & 256:
-            animType = "relative"
-        elif fileInfoBitfield & 1024:
-            animType = "additive"
-
-        # ???
-        if animType == "absolute":
-            f.read(2) # ???
-        else:
-            print("Cannot read anim type '%s'" % animType)
-            return
-
-        # Read joint names
-        joints = []
-        for i in range(numJoints):
-            joints.append(ReadNullTerminatedString(f))
-        print (joints)
-
-        # Read joint frame data
-        for i in range(numJoints):
-            numRotations = struct.unpack('<H', f.read(2))[0]
-            for j in range(numRotations):
-                rot = ReadJointRotation(f)
-
-            numPositions = struct.unpack('<H', f.read(2))[0]
-            for j in range(numPositions):
-                pos = struct.unpack('<fff', f.read(12))
-                print (pos)
-
-
-
-# ------------------------------------------------------------------------------------------------------------------------------------------------------------------
-# -------------------------------------------------------------------------- Import XModel -------------------------------------------------------------------------
-# ------------------------------------------------------------------------------------------------------------------------------------------------------------------
-def ImportXModel(game):
-    codRootPath = GetRootFolder(None, game) # Only call this once, because it might create a dialog box
-    xmodelPath = ImportFileSelectDialog(codRootPath, "XModel")
-    if not xmodelPath:
-        return
-
-    # Show progress bar
-    if cmds.control("w"+OBJECT_NAMES['progress'][0], exists=True):
-        cmds.deleteUI("w"+OBJECT_NAMES['progress'][0])
-    progressWindow = cmds.window("w"+OBJECT_NAMES['progress'][0], title=OBJECT_NAMES['progress'][1], width=302, height=22)
-    cmds.columnLayout()
-    progressControl = cmds.progressBar(OBJECT_NAMES['progress'][0], width=300, progress=0)
-    cmds.showWindow(progressWindow)
-    cmds.refresh() # Force the progress bar to be drawn
-
-    try:
-        print("Importing XModel '%s'" % os.path.basename(xmodelPath))
-        with open(xmodelPath, "rb") as f:
-            version = f.read(2)
-            if len(version) == 0 or struct.unpack('H', version)[0] not in SUPPORTED_XMODELS:
-                MessageBox("ERROR: Not a valid XModel file")
-            print("")
-            if game == "CoD4":
-                f.read(25) # ???
-                ReadNullTerminatedString(f)
-            elif game == "CoD5":
-                f.read(26) # ???
-                ReadNullTerminatedString(f)
-            elif game == "CoD7":
-                f.read(28) # ???
-                ReadNullTerminatedString(f)
-                ReadNullTerminatedString(f)
-                f.read(5)
-            print(f.tell())
-            lods = []
-            for i in range(4): # 4 is possible number of lods
-                someInt = struct.unpack('<I', f.read(4))
-                lodFileName = ReadNullTerminatedString(f)
-
-                if lodFileName != "":
-                    lods.append({"name":lodFileName})
-
-
-            if len(lods) == 0:
-                MessageBox("ERROR: This XModel has no data (no LOD files)!")
-                return
-
-            f.read(4) # Spacer if next int isn't 0, otherwise ???
-            count = struct.unpack('<I', f.read(4))[0]
-            print(count)
-            for i in range(count):
-                subcount = struct.unpack('<I', f.read(4))[0]
-                f.read((subcount * 48) + 36) # ???
-
-            for lod in lods:
-                materials = []
-                numMaterials = struct.unpack('<H', f.read(2))[0]
-                for i in range(numMaterials):
-                    materials.append(ReadNullTerminatedString(f))
-                lod["materials"] = materials
-
-            # Load joint data (24 bytes per joint) ???
-
-            lodToLoad = lods[0]
-
-            if len(lods) > 1:
-                buttons = []
-                lodDict = {}
-                for lod in lods:
-                    buttons.append(lod["name"])
-                    lodDict[lod["name"]] = lod
-                buttons.sort()
-
-                result = cmds.confirmDialog(title="Select LOD level", message="This model has more than one LOD level. Select which one to import:", button=buttons, defaultButton=buttons[0], dismissString="EXIT")
-                if result in lodDict:
-                    lodToLoad = lodDict[result]
-
-            lodToLoad["transformGroup"] = cmds.group(empty=True, name=lodToLoad["name"])
-
-            lodToLoad["materialMaps"] = LoadMaterials(lodToLoad, codRootPath)
-            lodToLoad["joints"] = LoadJoints(lodToLoad, codRootPath)
-            LoadSurfaces(lodToLoad, codRootPath, game)
-            AutoIKHandles(lodToLoad)
-            cmds.select(lodToLoad["transformGroup"], replace=True)
-    finally:
-        # Delete progress bar
-        cmds.deleteUI(progressWindow, window=True)
-
-def LoadSurfaces(lod, codRootPath, game):
-    print("Loading XModel surface '%s'" % lod["name"])
-
-    with open(os.path.join(codRootPath, "raw/xmodelsurfs/%s" % lod["name"]), "rb") as f:
-        version = f.read(2)
-        if len(version) == 0 or struct.unpack('H', version)[0] not in SUPPORTED_XMODELS:
-            MessageBox("ERROR: Not a valid XModel surface file")
-            return
-
-        numMeshes = struct.unpack('<H', f.read(2))[0]
-
-        if numMeshes != len(lod["materials"]):
-            MessageBox("ERROR: Different number of meshes and materials on LOD '%s'" % lod["name"])
-            return
-
-        meshesCreated = []
-
-        cmds.progressBar(OBJECT_NAMES['progress'][0], edit=True, maxValue=numMeshes*5+1, progress=0)
-
-        for i in range(numMeshes):
-            cmds.window("w"+OBJECT_NAMES['progress'][0], edit=True, title="Loading mesh %i..." % i)
-
-            # Read mesh header
-            a = struct.unpack('<B', f.read(1))[0] # ???
-            b = struct.unpack('<H', f.read(2))[0] # ???
-            numVerts = struct.unpack('<H', f.read(2))[0]
-            numTris = struct.unpack('<H', f.read(2))[0]
-            numVerts2 = struct.unpack('<H', f.read(2))[0]
-
-            physiqued = numVerts != numVerts2
-            if physiqued:
-                f.read(2) # ???
-                print("\tMesh %i is physiqued... this may not load correctly" % i)
-                if numVerts2 != 0:
-                    while struct.unpack('H', f.read(2))[0] != 0: # Search for next 0 short ???
-                        pass
-                    f.read(2) # ???
-            else:
-                # If a mesh is being influenced by only 1 vert
-                # then it only stores vert. index. with 1.0
-                # influence.
-                bone = struct.unpack('<I', f.read(4)) # ???
-                single_joint_bind = lod["joints"][bone[0]]["name"]
-
-            vertexArray = OpenMaya.MFloatPointArray()
-            uArray = OpenMaya.MFloatArray()
-            vArray = OpenMaya.MFloatArray()
-            polygonCounts = OpenMaya.MIntArray(numTris, 3)
-            polygonConnects = OpenMaya.MIntArray()
-            normals = []
-            vertsWeights = []
-
-            ProgressBarStep()
-
-            bones = []
-
-            # Read vertices
-            for j in range(numVerts):
-                # f.read(12) # ???
-                normal = struct.unpack('<fff', f.read(12)) # ???
-                normal = OpenMaya.MVector(normal[0], normal[1], normal[2])
-                color = struct.unpack('<BBBB', f.read(4))
-                uv = struct.unpack('<ff', f.read(8))
-                if game == "CoD7":
-                    f.read(28)
-                else:
-                    f.read(24)
-
-
-                numWeights = 0
-                finalBoneNumber = 0
-
-                if physiqued:
-                    numWeights = struct.unpack('<B', f.read(1))[0]
-                    finalBoneNumber = struct.unpack('<H', f.read(2))[0]
-
-                pos = struct.unpack('<fff', f.read(12))
-                totalWeight = 0
-                weights = []
-
-                for k in range(numWeights):
-                    weight = struct.unpack('<HH', f.read(4)) # [0] = bone number, [1] = weight mapped to integer (range 0-(2^16))
-                    totalWeight += weight[1] / 65536.0
-                    joint = lod["joints"][weight[0]]["name"]
-                    weights.append((joint, weight[1] / 65536.0))
-
-                weights.append((lod["joints"][finalBoneNumber]["name"], 1 - totalWeight)) # Final bone gets remaining weight
-                vertsWeights.append(weights)
-
-                vertexArray.append(pos[0]/CM_TO_INCH, pos[1]/CM_TO_INCH, pos[2]/CM_TO_INCH)
-                normals.append(normal)
-                uArray.append(uv[0])
-                vArray.append(1-uv[1])
-
-            # Read face indices
-            tris_list = OpenMaya.MIntArray()
-            vert_list = OpenMaya.MIntArray()
-            _normals = OpenMaya.MVectorArray()
-            for j in range(numTris):
-                face = struct.unpack('<HHH', f.read(6))
-                tris_list.append(j)
-                tris_list.append(j)
-                tris_list.append(j)
-                polygonConnects.append(face[0])
-                polygonConnects.append(face[2])
-                polygonConnects.append(face[1])
-                vert_list.append(face[0])
-                vert_list.append(face[2])
-                vert_list.append(face[1])
-                _normals.append(normals[face[0]])
-                _normals.append(normals[face[2]])
-                _normals.append(normals[face[1]])
-
-
-            ProgressBarStep()
-
-            # Create mesh
-            mesh = OpenMaya.MFnMesh()
-            transform = mesh.create(numVerts, numTris, vertexArray, polygonCounts, polygonConnects)
-            mesh.setFaceVertexNormals(_normals, tris_list, vert_list)
-
-            # UV map
-            mesh.setUVs(uArray, vArray)
-            mesh.assignUVs(polygonCounts, polygonConnects)
-
-            # Rename mesh
-            transformDagPath = OpenMaya.MDagPath()
-            OpenMaya.MDagPath.getAPathTo(transform, transformDagPath)
-
-            newPath = cmds.parent(transformDagPath.fullPathName(), lod["transformGroup"])
-            newPath = cmds.rename(newPath, "mesh%i" % i)
-
-            meshesCreated.append(newPath)
-
-            ProgressBarStep()
-
-            # Joint weights
-            # TODO: Make this faster!!! Soooo sloowwwwwww
-            if physiqued:
-                skin = cmds.skinCluster(lod["joints"][0]["name"], newPath)[0] # Bind the mesh to the root joint for now
-                for j, vertWeights in enumerate(vertsWeights):
-                    cmds.skinPercent(skin, "%s.vtx[%i]" % (newPath, j), zeroRemainingInfluences=True, transformValue=vertWeights)
-            else:
-                skin = cmds.skinCluster(single_joint_bind, newPath,tsb=True, mi=1)[0]
-            ProgressBarStep()
-
-            # Apply textures
-            shader = cmds.shadingNode("lambert", name=lod["materials"][i], asShader=True)
-            cmds.select(newPath)
-            cmds.hyperShade(assign=shader)
-
-            colorMap = cmds.shadingNode("file", name=lod["materials"][i] + "_colorMap", asTexture=True)
-            cmds.connectAttr("%s.outColor" % colorMap, "%s.color" % shader)
-
-            if "colorMap" in lod["materialMaps"][lod["materials"][i]]:
-                cmds.setAttr("%s.fileTextureName" % colorMap, os.path.join(codRootPath, "raw/images/%s/%s.dds" % (lod["name"], lod["materialMaps"][lod["materials"][i]]["colorMap"])), type="string")
-
-            # Merge duplicates
-            mel.eval("polyMergeVertex  -d 0.01 -am 1 -ch 0 %s;" % newPath) # Merge duplicate verts
-            mel.eval("polyMergeUV -d 0.01 -ch 0 %s;" % newPath) # Merge duplicate UVs
-            ProgressBarStep()
-
-        if len(f.read(1)) != 0: # Check if it's at the end of the file
-            MessageBox("The export completed, however it's quite likely that at least one of the meshes did not import correctly. See the Script Editor output for more information.")
-    ProgressBarStep()
-
-def LoadJoints(lod, codRootPath):
-    print("Loading XModel joints '%s'" % lod["name"])
-    cmds.window("w"+OBJECT_NAMES['progress'][0], edit=True, title="Loading joints...")
-
-    joints = []
-    if not os.path.exists(os.path.join(codRootPath, "raw/xmodelparts/%s" % lod["name"])):
-        # cmds.joint("tag_origin", orientation=(0,0,0), position=(0,0,0), relative=True)
-        return
-    with open(os.path.join(codRootPath, "raw/xmodelparts/%s" % lod["name"]), "rb") as f:
-        version = f.read(2)
-        if len(version) == 0 or struct.unpack('H', version)[0] not in SUPPORTED_XMODELS:
-            MessageBox("ERROR: Not a valid XModel parts file")
-            return
-
-        # Number of bones
-        numJoints = struct.unpack('<H', f.read(2))[0]
-
-        cmds.progressBar(OBJECT_NAMES['progress'][0], edit=True, maxValue=numJoints*2+1, progress=0)
-
-        if numJoints == 0: # Special case
-            joints.append({"parent": -1, "pos": (0.0,0.0,0.0), "rot": (0.0,0.0,0.0), "name": "TAG_ORIGIN"})
-            cmds.select(clear=True)
-            cmds.joint(name=joints[0]["name"], orientation=(0.0,0.0,0.0), position=(0.0,0.0,0.0), relative=True)
-            ProgressBarStep()
-            return joints
-
-
-        f.read(2) # ???
-
-        # Joint data
-        joints.append({"parent": -1, "pos": (0.0,0.0,0.0), "rot": (0.0,0.0,0.0)}) # parent joint
-        for i in range(numJoints):
-            parentJoint = struct.unpack('<B', f.read(1))[0]
-            pos = struct.unpack('<fff', f.read(12))
-            rot = ReadJointRotation(f)
-
-            joints.append({"parent": parentJoint, "pos": pos, "rot": rot})
-            ProgressBarStep()
-
-        for i in range(numJoints+1):
-            joints[i]["name"] = ReadNullTerminatedString(f).lower()
-
-        for joint in joints:
-            if joint["parent"] >= 0: # Select parent
-                cmds.select(joints[joint["parent"]]["name"], replace=True)
-            else:
-                cmds.select(clear=True)
-
-            cmds.joint(name=joint["name"], orientation=joint["rot"], position=(joint["pos"][0]/CM_TO_INCH, joint["pos"][1]/CM_TO_INCH, joint["pos"][2]/CM_TO_INCH), relative=True)
-            ProgressBarStep()
-
-    ProgressBarStep()
-    return joints
-
-def LoadMaterials(lod, codRootPath):
-    noDupMaterials = list(set(lod["materials"]))
-
-    cmds.window("w"+OBJECT_NAMES['progress'][0], edit=True, title="Loading materials...")
-    cmds.progressBar(OBJECT_NAMES['progress'][0], edit=True, maxValue=len(noDupMaterials)*2+1, progress=0)
-
-    iwdImages = LoadMainIWDImages(codRootPath)
-    ProgressBarStep()
-
-    # Create output folder
-    if not os.path.exists(os.path.join(codRootPath, "raw/images/%s/" % lod["name"])):
-        os.makedirs(os.path.join(codRootPath, "raw/images/%s/" % lod["name"]))
-
-    # Create material info file
-    infofile = open(os.path.join(codRootPath, "raw/images/%s/%s" % (lod["name"], "%s Material Info.txt" % lod["name"])), "w")
-
-    # Load materials
-    outMaterialList = {}
-    for material in noDupMaterials:
-        materialMaps = {}
-        # http://www.diegologic.net/diegologic/Programming/CoD4%20Material.html
-        path = os.path.join(codRootPath, "raw/materials/%s" % material)
-        path = os.path.normpath(path)
-        print("Loading material '%s'" % material)
-        if not os.path.exists(path):
-            print("Failed loading material, path does not exist.")
-            continue
-        with open(path, "rb") as f:
-            f.read(48) # Skip start of header
-            numMaps = struct.unpack('<H', f.read(2))[0]
-            f.read(14) # Skip the rest of header
-
-            for i in range(numMaps):
-                mapTypeOffset = struct.unpack('<I', f.read(4))[0]
-                f.read(4) # Skip
-                mapNameOffset = struct.unpack('<I', f.read(4))[0]
-                current = f.tell()
-
-                f.seek(mapTypeOffset)
-                mapType = ReadNullTerminatedString(f)
-                f.seek(mapNameOffset)
-                mapName = ReadNullTerminatedString(f)
-                f.seek(current)
-                materialMaps[mapType] = mapName
-
-        infofile.write("Material: %s\n" % material)
-        for type, mapName in materialMaps.items():
-            infofile.write("\t%s: %s\n" % (type, mapName))
-        infofile.write("\n")
-
-        outMaterialList[material] = materialMaps
-        ProgressBarStep()
-
-        # Gather .iwis
-        rawImages = os.listdir(os.path.join(codRootPath, "raw/images/"))
-        for type, mapName in materialMaps.items():
-            outPath = os.path.join(codRootPath, "raw/images/%s/%s%s" % (lod["name"], mapName, ".iwi"))
-            if os.path.exists(outPath):
-                continue
-
-            if (mapName + ".iwi") in rawImages:
-                shutil.copy(os.path.join(codRootPath, "raw/images/%s%s" % (mapName, ".iwi")), os.path.join(codRootPath, "raw/images/%s/" % lod["name"]))
-            elif (mapName + ".iwi") in iwdImages:
-                iwdName = iwdImages[mapName + ".iwi"]
-                zip = zipfile.ZipFile(os.path.join(codRootPath, "main/%s" % iwdName), "r")
-
-                # Extract from zip
-                source = zip.open("images/%s%s" % (mapName, ".iwi"))
-                target = file(outPath, "wb")
-                shutil.copyfileobj(source, target)
-                source.close()
-                target.close()
-
-            if type == "colorMap":
-                try:
-                    IWIToDDS(outPath)
-                except:
-                    print(traceback.format_exc())
-
-        ProgressBarStep()
-
-    infofile.close()
-    return outMaterialList
-
-def AutoIKHandles(lod):
-    if len(lod["joints"]) < 2:
-        return
-
-    result = cmds.confirmDialog(title="Auto IK Handles", message="Is this a character (player or AI) model?", button=["Yes", "No"], defaultButton="No", dismissString="No")
-    if result == "Yes":
-        # Arms
-        SafeIKHandle("IK_Arm_LE", "J_Shoulder_LE", "J_Wrist_LE")
-        SafeIKHandle("IK_Arm_RI", "J_Shoulder_RI", "J_Wrist_RI")
-
-        # Left hand
-        SafeIKHandle("IK_Index_LE", "J_Index_LE_1", "J_Index_LE_3")
-        SafeIKHandle("IK_Mid_LE", "J_Mid_LE_1", "J_Mid_LE_3")
-        SafeIKHandle("IK_Ring_LE", "J_Ring_LE_1", "J_Ring_LE_3")
-        SafeIKHandle("IK_Pinky_LE", "J_Pinky_LE_1", "J_Pinky_LE_3")
-        SafeIKHandle("IK_Thumb_LE", "J_Thumb_LE_1", "J_Thumb_LE_3")
-
-        # Right hand
-        SafeIKHandle("IK_Index_RI", "J_Index_RI_1", "J_Index_RI_3")
-        SafeIKHandle("IK_Mid_RI", "J_Mid_RI_1", "J_Mid_RI_3")
-        SafeIKHandle("IK_Ring_RI", "J_Ring_RI_1", "J_Ring_RI_3")
-        SafeIKHandle("IK_Pinky_RI", "J_Pinky_RI_1", "J_Pinky_RI_3")
-        SafeIKHandle("IK_Thumb_RI", "J_Thumb_RI_1", "J_Thumb_RI_3")
-
-        # Legs
-        SafeIKHandle("IK_Leg_LE", "J_Hip_LE", "J_Ankle_LE")
-        SafeIKHandle("IK_Leg_RI", "J_Hip_RI", "J_Ankle_RI")
-
-def SafeIKHandle(name, joint1, joint2):
-    # Only apply the IK Handle if both joints exist
-    if cmds.objExists(joint1) and cmds.nodeType(joint1) == 'joint' and cmds.objExists(joint2) and cmds.nodeType(joint2) == 'joint':
-        cmds.ikHandle(name=name, startJoint=joint1, endEffector=joint2)
-
-def LoadMainIWDImages(codRootPath):
-    iwdImages = {}
-
-    if not os.path.exists(os.path.join(codRootPath, "main/")):
-        return iwdImages
-
-    iwds = os.listdir(os.path.join(codRootPath, "main/"))
-    for iwd in iwds:
-        if not iwd.endswith(".iwd"):
-            continue
-
-        zip = zipfile.ZipFile(os.path.join(codRootPath, "main/") + iwd, "r")
-        images = zip.namelist()
-        images = [x for x in images if x.startswith("images/")]
-        for i in range(len(images)):
-            imageName = images[i][7:]
-            if len(imageName) > 0:
-                iwdImages[imageName] = iwd
-
-    return iwdImages
-
-
-
-# ------------------------------------------------------------------------------------------------------------------------------------------------------------------
-# --------------------------------------------------------------------------- IWI to DDS ---------------------------------------------------------------------------
-# ------------------------------------------------------------------------------------------------------------------------------------------------------------------    
-def IWIToDDS(inIWIPath):
-    splitPath = os.path.splitext(inIWIPath)
-    outDDSPath = splitPath[0] + ".dds"
-    supported_headers = [6, 13]
-    print("Converting %s to DDS" % os.path.basename(inIWIPath))
-
-    iwi_data = {}
-    # Offsets are different for V13 IWIs
-    iwi_data[6] = [8, 7]
-    iwi_data[13] = [9, 8]
-
-    if not os.path.exists(inIWIPath):
-        return False
-
-    with open(inIWIPath, 'rb') as inf:
-        # http://www.matejtomcik.com/Public/Projects/IWIExtractor/
-        if inf.read(3) != "IWi": # Read file identifier
-            print("\tERROR: Not a valid IWI file")
-            return False
-
-        header = struct.unpack('<BBBHHBBIIII', inf.read(25))
-        print("Header Version: %i" % header[0])
-        if header[0] not in supported_headers: # Make sure it's V6 or V13 IWI
-            print("\tERROR: Unsupported IWI version")
-            return False
-
-        imageType = None
-
-        if header[1] == 0xB: # DXT1
-            imageType = "DXT1"
-        elif header[1] == 0xC: # DXT3
-            imageType = "DXT3"
-        elif header[1] == 0xD: # DXT5
-            imageType = "DXT5"
-        else:
-            print("\tERROR: Unknown image format")
-            return False
-        print("Writing_DDS")
-        with open(outDDSPath, 'wb') as outf:
-            # http://msdn.microsoft.com/en-us/library/windows/desktop/bb943991(v=vs.85).aspx
-            outf.write("DDS ") # File indentifier
-            print("Written that stuff1")
-            # DDS_HEADER                  size, flags, height,      width,     pitch, depth, mipmap count
-            outf.write(struct.pack('<7I', 124, 659463, header[4], header[3], 0,     0,        1))
-            outf.write(struct.pack('<11I', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) # Reserved
-            # DDS_PIXELFORMAT                   size,  flags, type,  masks
-            outf.write(struct.pack('II4s5I', 32,     4, imageType, 0, 0, 0, 0, 0))
-            # DDS_HEADER                caps1
-            outf.write(struct.pack('5I', 4198408, 0, 0, 0, 0))
-            print("Written that stuff")
-            # Copy Images
-            # MIPMAP 0
-            inf.seek(header[iwi_data[header[0]][0]])
-            outf.write(inf.read(header[iwi_data[header[0]][1]] - header[iwi_data[header[0]][0]]))
-            # # MIPMAP 1
-            # inf.seek(header[9])
-            # outf.write(inf.read(header[8] - header[9]))
-            # # MIPMAP 2
-            # inf.seek(header[10])
-            # outf.write(inf.read(header[9] - header[10]))
-
-    return True
-
 
 # ------------------------------------------------------------------------------------------------------------------------------------------------------------------                
 # ---------------------------------------------------------------- Export Joints (XModel and XAnim) ----------------------------------------------------------------
@@ -897,6 +246,11 @@ def GetJointList(export_type=None):
         # Cosmetic Bone ID (for xmodel_export)
         cosmetic_id = None
 
+    # Read this once, it's looked up in the registry
+    automatic_rename = QueryToggableOption("AutomaticRename")
+    # Indices (in joints) of every bone below the cosmetic parent
+    cosmetic_indices = set()
+
     # Get selected objects
     selectedObjects = OpenMaya.MSelectionList()
     OpenMaya.MGlobal.getActiveSelectionList(selectedObjects)
@@ -929,7 +283,7 @@ def GetJointList(export_type=None):
                 # Name of the bone. Split it to remove dagpath seperator and namespace.
                 bone_name = node[1].partialPathName().split("|")[-1].split(":")[-1]
                 # Check for automatic rename.
-                if QueryToggableOption("AutomaticRename"):
+                if automatic_rename:
                     # Run over dictonary for possible joints to rename.
                     for potjoints, new_name in RENAME_DICTONARY.items():
                         # Found one
@@ -938,13 +292,10 @@ def GetJointList(export_type=None):
                             if potjoints[1] is None or potjoints[1] == bone_parentname:
                                 bone_name = new_name
 
-                # Check if we have cosmetic bone.
-                if cosmeticBone is not None and bone_parentname == cosmeticBone:
-                    # Append it.
-                    cosmetic_list.append((node[0], bone_name, node[1]))
-                else:
-                    # Not a cosmetic, add it to normal joints.
-                    joints.append((node[0], bone_name, node[1]))
+                # Everything below the cosmetic parent is cosmetic, not just its direct children.
+                if cosmeticBone is not None and (bone_parentname == cosmeticBone or node[0] in cosmetic_indices):
+                    cosmetic_indices.add(index)
+                joints.append((node[0], bone_name, node[1]))
 
                 # Our cosmetic parent.
                 if bone_name == cosmeticBone:
@@ -960,8 +311,13 @@ def GetJointList(export_type=None):
                 childNode.getPath(dagPath)
                 searchQueue.put((index, childNode, selectedObjects.hasItem(dagPath) and dagPath.hasFn(OpenMaya.MFn.kJoint)))
 
-    # Cosmetic bones must be at the end, so append them AFTER we've added other bones.
-    joints = joints + cosmetic_list
+    # Cosmetic bones must be at the end, so move them AFTER the other bones and update the parent indices.
+    if cosmetic_indices:
+        order = sorted(range(len(joints)), key=lambda old: old in cosmetic_indices)
+        new_index = {old: new for new, old in enumerate(order)}
+        joints = [(new_index.get(joints[old][0], -1), joints[old][1], joints[old][2]) for old in order]
+        cosmetic_list = joints[-len(cosmetic_indices):]
+        cosmetic_id = new_index.get(cosmetic_id)
 
     return joints, cosmetic_list, cosmetic_id
 
@@ -1196,17 +552,18 @@ def ExportXModel(filePath, make_gdt=True):
     # Get list of joints including cosmetics
     joints = GetJointList("xmodel")
     # Export Mesh Information
-    ExportMeshData(joints[0], xmodel, merge_mesh)
+    error = ExportMeshData(joints[0], xmodel, merge_mesh)
+    if error:
+        return error
     # Export Joints
     if joints[0]:
         # Run through joints
         for i, joint in enumerate(joints[0]):
             # Get Data for this joint
             boneData = GetJointData(joint[2])
-            # Check for cosmetic
-            if(joint[0] == joints[2]):
-                bone.cosmetic = True
             bone = xModel.Bone(joint[1], joint[0])
+            # Check for cosmetic (they're always at the end of the list)
+            bone.cosmetic = i >= len(joints[0]) - len(joints[1])
             # Offset
             bone.offset = boneData[0]
             # Rotation
@@ -1400,39 +757,35 @@ def ExportMeshData(joints, xmodel, merge_mesh = True):
             clusterNode = OpenMaya.MObject()
             selList.getDependNode(0, clusterNode)
             skin = OpenMayaAnim.MFnSkinCluster(clusterNode)
+            # The influences are the same for every vertex, so only look them up once
+            weightJoints = OpenMaya.MDagPathArray()
+            skin.influenceObjects(weightJoints)
+            influenceNames = [weightJoints[k].partialPathName() for k in range(weightJoints.length())]
+            numWeights = OpenMaya.MScriptUtil() # Need this because getWeights crashes without being passed a count
+            numWeightsPtr = numWeights.asUintPtr()
         # Get vertices
         vertIter = OpenMaya.MItMeshVertex(dagPath)
         # Loop until we're done iterating over vertices
         while not vertIter.isDone():
             # Create Vertex
-            vertex = xModel.Vertex(
-                (
-                vertIter.position(OpenMaya.MSpace.kWorld).x*CM_TO_INCH,
-                vertIter.position(OpenMaya.MSpace.kWorld).y*CM_TO_INCH,
-                vertIter.position(OpenMaya.MSpace.kWorld).z*CM_TO_INCH
-                )
-            )
+            position = vertIter.position(OpenMaya.MSpace.kWorld)
+            vertex = xModel.Vertex((position.x*CM_TO_INCH, position.y*CM_TO_INCH, position.z*CM_TO_INCH))
             # Check for influences
             if hasSkin:
                 # Get weight values
                 weightValues = OpenMaya.MDoubleArray()
-                numWeights = OpenMaya.MScriptUtil() # Need this because getWeights crashes without being passed a count
-                skin.getWeights(dagPath, vertIter.currentItem(), weightValues, numWeights.asUintPtr())
-                # Get weight names
-                weightJoints = OpenMaya.MDagPathArray()
-                skin.influenceObjects(weightJoints)
+                skin.getWeights(dagPath, vertIter.currentItem(), weightValues, numWeightsPtr)
                 # Make sure the list of weight values and names match
-                if weightValues.length() != weightJoints.length():
+                if weightValues.length() != len(influenceNames):
                     PrintWarning("Failed to retrieve vertex weight list on '%s.vtx[%d]'; using default joints." %
                     (dagPath.partialPathName(), vertIter.index()))
                 # Remove weights of value 0 or weights from unexported joints
                 finalWeights = []
                 weightsSize = 0
-                for i in range(0, weightJoints.length()):
+                for i, jointName in enumerate(influenceNames):
                     # 0.000001 is the smallest decimal in xmodel exports
                     if weightValues[i] < 0.000001:
                         continue
-                    jointName = weightJoints[i].partialPathName()
                     # Check for unexported joints.
                     if not jointName in jointDict:
                         PrintWarning("Unexported joint %s is influencing vertex '%s.vtx[%d]' by %f%%\n" %
@@ -1575,6 +928,15 @@ def ExportMeshData(joints, xmodel, merge_mesh = True):
 # ------------------------------------------------------------------------------------------------------------------------------------------------------------------
 # -------------------------------------------------------------------------- Export XAnim --------------------------------------------------------------------------
 # ------------------------------------------------------------------------------------------------------------------------------------------------------------------
+@contextmanager
+def PausedViewport():
+    """Stop Maya redrawing the viewport while stepping through frames."""
+    cmds.refresh(suspend=True)
+    try:
+        yield
+    finally:
+        cmds.refresh(suspend=False)
+
 def ExportXAnim(filePath):
     # Progress bar
     numSelectedObjects = len(cmds.ls(selection=True))
@@ -1588,15 +950,15 @@ def ExportXAnim(filePath):
     frameStart = cmds.intField(OBJECT_NAMES['xanim'][0]+"_FrameStartField", query=True, value=True)
     frameEnd = cmds.intField(OBJECT_NAMES['xanim'][0]+"_FrameEndField", query=True, value=True)
     fps = cmds.intField(OBJECT_NAMES['xanim'][0]+"_FPSField", query=True, value=True)
-    QMultiplier = math.pow(2,cmds.intField(OBJECT_NAMES['xanim'][0]+"_qualityField", query=True, value=True))
-    multiplier = 1/QMultiplier
-    fps = fps/multiplier
+    # Quality exports extra frames in between the real ones: 0 = 1 per frame, 1 = 2, 2 = 4...
+    QMultiplier = 2 ** cmds.intField(OBJECT_NAMES['xanim'][0]+"_qualityField", query=True, value=True)
+    fps = fps*QMultiplier
     # Reverse Bool
     reverse = cmds.checkBox("CoDMAYA_ReverseAnim", query=True, value=True)
     # Export Tag Align
     write_tag_align = cmds.checkBox("CoDMAYA_TAGALIGN", query=True, value=True)
     # Frame Range
-    frame_range = range(int(frameStart/multiplier), int((frameEnd+1)/multiplier))
+    frame_range = range(frameStart*QMultiplier, frameEnd*QMultiplier + 1)
     # Check if we want to reverse this anim.
     if reverse:
         frame_range = list(reversed(frame_range))
@@ -1604,8 +966,6 @@ def ExportXAnim(filePath):
         return "Error: Invalid frame range (start < 0 or start > end)"
     if fps <= 0:
         return "Error: Invalid FPS (fps < 0)"
-    if multiplier <= 0 or multiplier > 1:
-        return "Error: Invalid multiplier (multiplier < 0 && multiplier >= 1)"
     # Set Progress bar to our frame length
     cmds.progressBar(OBJECT_NAMES['progress'][0], edit=True, maxValue=len(frame_range) + 1)
     # Create Directory/ies
@@ -1627,33 +987,34 @@ def ExportXAnim(filePath):
     if write_tag_align:
         xanim.parts.append(xAnim.PartInfo("TAG_ALIGN"))
     # Loop through frames
-    for n, i in enumerate(frame_range):
-        # Jump to frame
-        cmds.currentTime(i)
-        # Create Frame
-        frame = xAnim.Frame(n)
-        # Loop through joints
-        for j, joint in enumerate(joints[0]):
-            # Create Frame Part
-            frame_bone = xAnim.FramePart()
-            # Grab joint data for this part.
-            boneData = GetJointData(joint[2])
-            # Offset
-            frame_bone.offset = boneData[0]
-            # Rotation
-            frame_bone.matrix = boneData[1]
-            # Append it.
-            frame.parts.append(frame_bone)
-        # Export Tag Align (required for some anims)
-        if write_tag_align:
-            frame_bone = xAnim.FramePart()
-            frame_bone.offset = (0, 0, 0)
-            frame_bone.matrix = [(1, 0, 0), (0, 1, 0), (0, 0, 1)]
-            frame.parts.append(frame_bone)
-        # Add Frame
-        xanim.frames.append(frame)
-        # Increment Progress
-        ProgressBarStep()
+    with PausedViewport():
+        for n, i in enumerate(frame_range):
+            # Jump to frame
+            cmds.currentTime(i/QMultiplier)
+            # Create Frame
+            frame = xAnim.Frame(n)
+            # Loop through joints
+            for j, joint in enumerate(joints[0]):
+                # Create Frame Part
+                frame_bone = xAnim.FramePart()
+                # Grab joint data for this part.
+                boneData = GetJointData(joint[2])
+                # Offset
+                frame_bone.offset = boneData[0]
+                # Rotation
+                frame_bone.matrix = boneData[1]
+                # Append it.
+                frame.parts.append(frame_bone)
+            # Export Tag Align (required for some anims)
+            if write_tag_align:
+                frame_bone = xAnim.FramePart()
+                frame_bone.offset = (0, 0, 0)
+                frame_bone.matrix = [(1, 0, 0), (0, 1, 0), (0, 0, 1)]
+                frame.parts.append(frame_bone)
+            # Add Frame
+            xanim.frames.append(frame)
+            # Increment Progress
+            ProgressBarStep()
 
     # Get Notetracks for this Slot
     slotIndex = cmds.optionMenu(OBJECT_NAMES['xanim'][0]+"_SlotDropDown", query=True, select=True)
@@ -1680,7 +1041,7 @@ def ExportXAnim(filePath):
         # Get Frame and attempt to parse it
         frame=0
         try:
-            frame = int(parts[1]) - frameStart
+            frame = (int(parts[1]) - frameStart)*QMultiplier
             if(reverse):
                 frame = (len(frame_range) - 1) - frame
         except ValueError:
@@ -1773,29 +1134,11 @@ def ExportXCam(filePath):
     frameStart = cmds.intField(OBJECT_NAMES['xcam'][0]+"_FrameStartField", query=True, value=True)
     frameEnd = cmds.intField(OBJECT_NAMES['xcam'][0]+"_FrameEndField", query=True, value=True)
     fps = cmds.intField(OBJECT_NAMES['xcam'][0]+"_FPSField", query=True, value=True)
-    # QMultiplier = math.pow(2,cmds.intField(OBJECT_NAMES['xcam'][0]+"_qualityField", query=True, value=True))
-    #multiplier = 1/QMultiplier
-    multiplier = 1
-    fps = fps/multiplier
     if frameStart < 0 or frameStart > frameEnd:
         return "Error: Invalid frame range (start < 0 or start > end)"
     if fps <= 0:
         return "Error: Invalid FPS (fps < 0)"
-    if multiplier <= 0 or multiplier > 1:
-        return "Error: Invalid multiplier (multiplier < 0 && multiplier >= 1)"
-    # Open file
-    f = None
-    try:
-        # Create export directory if it doesn't exist
-        directory = os.path.dirname(filePath)
-        if not os.path.exists(directory):
-            os.makedirs(directory)
-        # Create files
-        f = open(filePath, 'w')
-    except (IOError, OSError) as e:
-        typex, value, traceback = sys.exc_info()
-        return "Unable to create files:\n\n%s" % value.strerror
-    fLength = ((frameEnd-frameStart+1) / multiplier)
+    fLength = frameEnd-frameStart+1
     # Write header
 
     outputJSON = {
@@ -1803,7 +1146,7 @@ def ExportXCam(filePath):
         "framerate" : fps,
         "numframes" : fLength
     }
-    outputJSON["scene"] = os.path.normpath(os.path.abspath(cmds.file(query=True, sceneName=True))).encode('ascii', 'ignore').replace('\\','/')
+    outputJSON["scene"] = os.path.normpath(os.path.abspath(cmds.file(query=True, sceneName=True))).encode('ascii', 'ignore').decode('ascii').replace('\\','/')
 
     outputJSON["align"] = {
         "tag" : "tag_align",
@@ -1839,12 +1182,13 @@ def ExportXCam(filePath):
         outputJSON["cameras"][i]["farz"] = 4000
 
         outputJSON["cameras"][i]["animation"] = []
-        for j in range(int(frameStart), int((frameEnd+1))):
-            cmds.currentTime(j)
-            outputJSON["cameras"][i]["animation"].append({
-                "frame" : j
-            })
-            WriteCameraData(False, outputJSON["cameras"][i]["animation"][j-frameStart], camera[1])
+        with PausedViewport():
+            for j in range(int(frameStart), int((frameEnd+1))):
+                cmds.currentTime(j)
+                outputJSON["cameras"][i]["animation"].append({
+                    "frame" : j
+                })
+                WriteCameraData(False, outputJSON["cameras"][i]["animation"][j-frameStart], camera[1])
 
     outputJSON["cameraSwitch"] = []
     cmds.currentTime(currentFrame)
@@ -1882,8 +1226,16 @@ def ExportXCam(filePath):
         })
         #f.write("{\n \"name\" : \"%s\",\n \"frame\" : %d\n},\n" % (note[0], note[1]))
 
-    json.dump(outputJSON, f, indent=4)
-    f.close()
+    # Write the file last, so a failed export doesn't leave an empty one behind
+    try:
+        # Create export directory if it doesn't exist
+        directory = os.path.dirname(filePath)
+        if not os.path.exists(directory):
+            os.makedirs(directory)
+        with open(filePath, 'w') as f:
+            json.dump(outputJSON, f, indent=4)
+    except OSError as e:
+        return "Unable to create files:\n\n%s" % e.strerror
     ProgressBarStep()
     cmds.refresh()
 
@@ -3076,7 +2428,8 @@ def ClearAndRemoveCastNotetracks(windowID):
     Works like ClearNotes(windowID) but performs a full CAST cleanup.
     """
     try:
-        detect_notetrack_mode()
+        # Always empty the notes stored for the exporter, or the next anim gets exported with them
+        ClearNotes(windowID)
         cast_node = "CastNotetracks"
 
         # --- Validate that CAST mode is active ---
@@ -3210,7 +2563,7 @@ def GeneralWindow_SaveSelection(windowID):
 
 def GeneralWindow_GetSavedSelection(windowID):
     slotIndex = cmds.optionMenu(OBJECT_NAMES[windowID][0]+"_SlotDropDown", query=True, select=True)
-    selection = cmds.getAttr(OBJECT_NAMES[windowID][2]+(".selections[%i]" % slotIndex))
+    selection = cmds.getAttr(OBJECT_NAMES[windowID][2]+(".selections[%i]" % slotIndex)) or []
 
     validSelection = []
     for obj in selection:
@@ -3268,7 +2621,8 @@ def GeneralWindow_ExportSelected(windowID, exportingMultiple):
         WarningsDuringExport = 0
     response = None
     try:
-        exec("response = %s(\"%s\")" % (OBJECT_NAMES[windowID][4], filePath))
+        # Called directly, because exec() can't pass the returned error back in Python 3
+        response = globals()[OBJECT_NAMES[windowID][4]](filePath)
     except Exception as e:
         response = "An unhandled error occurred during export:\n\n" + traceback.format_exc()
 
@@ -3285,6 +2639,8 @@ def GeneralWindow_ExportSelected(windowID, exportingMultiple):
         MessageBox("Warnings occurred during export. Check the script editor output for more details.")
 
 def GeneralWindow_ExportMultiple(windowID):
+    global WarningsDuringExport
+
     originalSlotIndex = cmds.optionMenu(OBJECT_NAMES[windowID][0]+"_SlotDropDown", query=True, select=True)
     any = False
     for i in range(1, EXPORT_WINDOW_NUMSLOTS+1):
@@ -3411,7 +2767,10 @@ def SetRootFolder(msg=None, game="none"):
     #if cmds.promptDialog(title="Set Root Path", message=msg or "Change your root path:\t\t\t", text=codRootPath) != "Confirm":
     #    return None
 
-    codRootPath = cmds.fileDialog2(fileMode=3, dialogStyle=2)[0] + "/"
+    selected = cmds.fileDialog2(fileMode=3, dialogStyle=2)
+    if not selected: # Cancelled
+        return None
+    codRootPath = selected[0] + "/"
 
     # Check to make sure the path exists
     if not os.path.isdir(codRootPath):
@@ -3466,7 +2825,10 @@ def RunExport2Bin(file):
         os.remove(file)
 
 def SetExport2Bin():
-    export2binpath = cmds.fileDialog2(fileMode=1, dialogStyle=2)[0]
+    selected = cmds.fileDialog2(fileMode=1, dialogStyle=2)
+    if not selected: # Cancelled
+        return ""
+    export2binpath = selected[0]
 
     # Check to make sure the path exists
     if not os.path.isfile(export2binpath):
@@ -3595,9 +2957,13 @@ def WeaponBinder():
     print("========== WeaponBinder COMPLETE ==========\n")
 
 
-def SetToggableOption(name="", val=0):
-    if not val:
-        val = int(cmds.menuItem(name, query=True, checkBox=True ))
+def SetToggableOption(name="", val=None):
+    """Save an option. Without val, saves the current state of its menu checkbox."""
+    if val is None:
+        val = cmds.menuItem(name, query=True, checkBox=True)
+    elif cmds.menuItem(name, exists=True):
+        cmds.menuItem(name, edit=True, checkBox=bool(val))
+    val = int(val)
 
     try:
         storageKey = reg.OpenKey(GLOBAL_STORAGE_REG_KEY[0], GLOBAL_STORAGE_REG_KEY[1], 0, reg.KEY_ALL_ACCESS)
@@ -3633,13 +2999,9 @@ try:
 except WindowsError:
     cmds.confirmDialog(message="It looks like this is your first time running CoD Maya Tools.\nYou will be asked to choose your game's root path.", button=['OK'], defaultButton='OK', title="First time configuration") #MessageBox("Please set your root path before starting to work with CoD Maya Tools")
     result = cmds.confirmDialog(message="Which Game will you be working with? (Can be changed in settings)\n\nCoD4 = MW, CoD5 = WaW, CoD7 = BO1, CoD12 = Bo3", button=['CoD1', 'CoD2', 'CoD4', "CoD5", "CoD7", "CoD12"], defaultButton='OK', title="First time configuration") #MessageBox("Please set your root path before starting to work with CoD Maya Tools")
-    SetCurrentGame(result)
-    SetRootFolder(None, result)
-    res = cmds.confirmDialog(message="Enable Automatic Updates?", button=['Yes', 'No'], defaultButton='No', title="First time configuration")
-    if res == "Yes":
-        SetToggableOption(name="AutoUpdate", val=1)
-    else:
-        SetToggableOption(name="AutoUpdate", val=0)
+    if result in XMODEL_VERSION: # Closing the dialog doesn't return a game
+        SetCurrentGame(result)
+        SetRootFolder(None, result)
     cmds.confirmDialog(message="You're set! You can now export models and anims to any CoD!")
 
 
